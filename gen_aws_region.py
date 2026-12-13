@@ -18,8 +18,16 @@ gen_aws_region.py —— 把 AWS 官方 ip-ranges.json「按区域→国家」�
 
 刻意排除
 --------
-  service 为 CLOUDFRONT / GLOBALACCELERATOR 的前缀（边缘 + anycast，不是地理固定单播）——CloudFront 另由
-  gen_cloudfront_pop*.py 按真实 POP 处理，别在这里当成某个 region 的机房段。
+  service 为 CLOUDFRONT / GLOBALACCELERATOR 的前缀。这两类不是「这个 region 的机房」：
+    - CloudFront 由 gen_cloudfront_split.py 拆开（GLOBAL 池交给 gen_cloudfront_pop.py 探 POP，
+      带 region 的段按国家落 cloudfront_region/）。
+    - Global Accelerator 同样由 gen_cloudfront_split.py 拆：region=GLOBAL 才是静态 anycast；
+      带具体 region 的是该地 POP（见 ga_region/），不进 aws_cc。
+  region=GLOBAL 的其它服务（ROUTE53、CHIME_MEETINGS、IVS_LOW_LATENCY，以及 AMAZON/EC2/S3 里标 GLOBAL 的）
+  是全球/anycast，不绑一个国家，这里跳过。
+
+  network_border_group 和父 region 不在同一国的 Local Zone（台北挂在东京区、伊斯坦布尔挂在法兰克福区、
+  圣地亚哥挂在弗吉尼亚区……）按边界组改记到实际国家，不跟父 region 走。
 
 退化：ip-ranges.json 拉不到 -> 告警、exit 0、不落文件，不阻断打包。
 """
@@ -54,7 +62,6 @@ AWS_REGION2CC = {
     "eu-north-1": "SE", "eu-south-1": "IT", "eu-south-2": "ES",
     # 中东 / 以色列 / 非洲
     "me-south-1": "BH", "me-central-1": "AE", "il-central-1": "IL", "af-south-1": "ZA",
-    # me-west-1：ip-ranges 里出现、但 AWS 官方 region 表暂无、国家归属未定 -> 先不映射（classify 会告警提示）
     # 东亚（ap-east-2 = 台北 台湾）
     "ap-east-1": "HK", "ap-east-2": "TW",
     "ap-northeast-1": "JP", "ap-northeast-2": "KR", "ap-northeast-3": "JP",
@@ -64,7 +71,41 @@ AWS_REGION2CC = {
     "ap-south-1": "IN", "ap-south-2": "IN",
     # 中国（如需）
     "cn-north-1": "CN", "cn-northwest-1": "CN",
+    # 中东（沙特）。2026-12 ip-ranges 已在发前缀，ipinfo 落到利雅得；AWS 宣布该区域 2026-12 开通。
+    "me-west-1": "SA",
 }
+
+# 父 region 的国家 ≠ 机器实际所在国的 network_border_group。
+# 同国的 Local Zone / Wavelength（lax、mia、sggov、hnl…）不列，跟父 region 走。
+# 2026-12 用 ipinfo 对过城市：tpe=台北、bkk=曼谷、han=河内、mnl=马尼拉、akl=奥克兰、
+# ath=雅典、ist=伊斯坦布尔、waw=华沙、cph=哥本哈根、hel=赫尔辛基、mct=马斯喀特、
+# los=拉各斯、bog=波哥大、bue=布宜诺斯艾利斯、lim=利马、qro=克雷塔罗、scl=圣地亚哥。
+NBG2CC = {
+    "ap-northeast-1-tpe-1": "TW",
+    "ap-southeast-1-bkk-1": "TH",
+    "ap-southeast-1-han-1": "VN",
+    "ap-southeast-1-mnl-1": "PH",
+    "ap-southeast-2-akl-1": "NZ",
+    "eu-central-1-ath-1": "GR",
+    "eu-central-1-ist-1": "TR",
+    "eu-central-1-waw-1": "PL",
+    "eu-north-1-cph-1": "DK",
+    "eu-north-1-hel-1": "FI",
+    "me-south-1-mct-1": "OM",
+    "af-south-1-los-1": "NG",
+    "us-east-1-bog-1": "CO",
+    "us-east-1-bue-1": "AR",
+    "us-east-1-lim-1": "PE",
+    "us-east-1-qro-1": "MX",
+    "us-east-1-scl-1": "CL",
+}
+
+
+def cc_of(region, nbg=""):
+    """region / network_border_group -> ISO2。跨境 Local Zone 以边界组为准。查不到返回 None。"""
+    if nbg and nbg in NBG2CC:
+        return NBG2CC[nbg]
+    return AWS_REGION2CC.get(region or "")
 
 
 def load_ranges(src):
@@ -80,7 +121,11 @@ def load_ranges(src):
 
 
 def classify(obj, group):
-    """group='country' -> 键是 cc；'region' -> 键是 region。返回 {key: [net,...]}, unknown_regions。"""
+    """group='country' -> 键是 cc；'region' -> 键是 region 或 Local Zone 的边界组。
+
+    返回 by_key, unknown_regions, nbg_moved, same_country_nbgs。
+    nbg_moved = 按跨境 Local Zone 改了国家的前缀条数。
+    """
     # 先收集边缘服务占用的前缀，稍后从地理归类里剔除
     edge = set()
     for key, field in (("prefixes", "ip_prefix"), ("ipv6_prefixes", "ipv6_prefix")):
@@ -89,25 +134,33 @@ def classify(obj, group):
                 edge.add(p.get(field))
 
     by_key, unknown = {}, set()
+    nbg_moved = 0
+    same_country_nbgs = set()
     for key, field in (("prefixes", "ip_prefix"), ("ipv6_prefixes", "ipv6_prefix")):
         for p in obj.get(key, []):
             cidr = p.get(field)
             region = p.get("region") or ""
+            nbg = p.get("network_border_group") or ""
             if not cidr or cidr in edge or region in NON_GEO_REGIONS:
                 continue
+            if nbg and nbg != region and nbg not in NBG2CC:
+                same_country_nbgs.add(nbg)
             if group == "region":
-                out_key = region
+                # 有边界组就用边界组，Local Zone 不会并进父 region 的文件
+                out_key = nbg or region
             else:
-                cc = AWS_REGION2CC.get(region)
+                if nbg in NBG2CC:
+                    nbg_moved += 1
+                cc = cc_of(region, nbg)
                 if not cc:
-                    unknown.add(region)
+                    unknown.add(region or nbg)
                     continue
                 out_key = cc
             try:
                 by_key.setdefault(out_key, []).append(ipaddress.ip_network(cidr, strict=False))
             except ValueError:
                 sys.stderr.write(f"[WARN] 跳过非法前缀: {cidr}\n")
-    return by_key, unknown
+    return by_key, unknown, nbg_moved, same_country_nbgs
 
 
 def main():
@@ -116,21 +169,32 @@ def main():
     ap.add_argument("--aws-json", default=DEFAULT_URL, help="ip-ranges.json 的本地路径或 URL（默认官方 URL）")
     ap.add_argument("--out-dir", required=True, help="每国/每区文件输出目录，如 .../mosdns_ip/aws_cc")
     ap.add_argument("--group", choices=("country", "region"), default="country",
-                    help="country=按国家(默认)；region=按 AWS 区域(更细，如区分 us-east/us-west)")
+                    help="country=按国家(默认，跨境 Local Zone 记实际国家)；"
+                         "region=按 region，Local Zone 单独成文件")
     args = ap.parse_args()
 
     obj = load_ranges(args.aws_json)
     if not obj:
         return 0  # 退化：不阻断打包
 
-    by_key, unknown = classify(obj, args.group)
+    by_key, unknown, nbg_moved, same_country_nbgs = classify(obj, args.group)
     if unknown:
         sys.stderr.write(f"[WARN] 这些 AWS region 不在 AWS_REGION2CC（已跳过，可补表）: {', '.join(sorted(unknown))}\n")
+    if nbg_moved:
+        sys.stderr.write(f"[OK] 跨境 Local Zone 改记到实际国家: {nbg_moved} 条前缀\n")
+    if same_country_nbgs:
+        sys.stderr.write(
+            f"[OK] 另有 {len(same_country_nbgs)} 个 network_border_group 跟父 region 不同，"
+            f"但是同国 Local Zone/Wavelength，仍跟父 region 走\n"
+        )
     if not by_key:
         sys.stderr.write("[WARN] 没解析到任何可归类前缀，不落文件，exit 0\n")
         return 0
 
     os.makedirs(args.out_dir, exist_ok=True)
+    for fn in os.listdir(args.out_dir):
+        if fn.endswith(".txt"):
+            os.remove(os.path.join(args.out_dir, fn))
     total = 0
     for k, nets in sorted(by_key.items()):
         merged = common.write_nets(os.path.join(args.out_dir, f"{k.lower()}.txt"), nets)

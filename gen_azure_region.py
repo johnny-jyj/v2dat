@@ -4,12 +4,14 @@
 gen_azure_region.py —— 把 Azure ServiceTags 里「带 region 的段」按 region→国家拆成每国一个文件。
 
 和 azure_fd 的区别（别混）：
-  - gen_cdn_sets.py 的 azure_fd = AzureFrontDoor / AzureCDN，是 Azure 的**全球 anycast 边缘/CDN**
-    （就近入网，region 字段为空，不分地区），进 cdn_ip_all 当 CDN 处理。
+  - gen_cdn_sets.py 的 azure_fd = AzureFrontDoor / AzureCDN。标签本身不带 region。
+    2026-12 抽查：小前缀（v4 /28+、v6 /120+）是单播 POP，按 geoip 落到 azure_fd_cc/；
+    更大的是 anycast 或粗聚合，留在 azure_fd_global.txt，不按国家拆。进 cdn_ip_all 的是全集。
   - 本脚本 = Azure 的**其余服务**（VM/存储/数据库… 云主机段）。ServiceTags 每条自带 region（如 eastasia），
-    是**地理固定单播**，可按 region→国家权威拆分（类似 gen_aws_region，无需探测）。**刻意跳过 FrontDoor/CDN**。
+    是**地理固定单播**，可按 region→国家权威拆分（类似 gen_aws_region，无需探测）。
+    **仍然整组跳过 FrontDoor/CDN**，避免和上面那套 POP/anycast 拆分各写一份。
 
-规模（实测 2026-07）：77 个 region、约 4.5 万条前缀——很大。所以 mosdns_config_gen.sh 里默认**注释不开**，按需启用。
+规模（实测 2026-07）：77 个 region、约 4.5 万条前缀——很大，但是云主机段，和 Front Door 那套分开落盘。
 
 产出：<out-dir>/<cc>.txt（eastasia->hk、southeastasia->sg、japaneast->jp、taiwannorth->tw …）。
 数据源：ServiceTags_Public JSON（gen_cdn_sets.discover_azure_url 自动发现，或 --azure-json/--azure-url 指定）。
@@ -63,7 +65,7 @@ AZURE_REGION2CC = {
     "newzealandnorth": "NZ",
 }
 
-# 全球 anycast 边缘/CDN，归 azure_fd（gen_cdn_sets），不在本脚本按地区拆。
+# Front Door / 旧 CDN 归 gen_cdn_sets（小段按国家、大段当 anycast），不在本脚本按 Azure region 再拆一次。
 SKIP_NAME_PREFIX = ("AzureFrontDoor", "AzureCDN")
 
 
@@ -107,7 +109,7 @@ def classify(obj):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="把 Azure ServiceTags 里带 region 的段按 region→国家拆（跳过 AzureFrontDoor/CDN 那批 anycast）")
+        description="把 Azure ServiceTags 里带 region 的云主机段按 region→国家拆（跳过 Front Door/CDN）")
     ap.add_argument("--azure-json", default=None, help="ServiceTags JSON 本地路径（优先）")
     ap.add_argument("--azure-url", default=None, help="ServiceTags JSON URL（默认自动发现）")
     ap.add_argument("--out-dir", required=True, help="每国文件输出目录，如 .../mosdns_ip/azure_cc")

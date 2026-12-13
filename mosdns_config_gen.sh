@@ -511,19 +511,26 @@ mv mosdns_config/mosdns_ip/twitter.txt mosdns_config/mosdns_ip/twitter_ip.txt
 mv mosdns_config/mosdns_ip/private.txt mosdns_config/mosdns_ip/private_ip.txt
 
 # ============================================================
-# §6 CDN IP 抽取 + CloudFront/AWS 按国家分类（纯数据，不读 yaml、不认识 FA、不做区域分区）
+# §6 CDN IP 抽取 + 云厂商/CDN 按国家拆开（纯数据，不读 yaml、不认识 FA、不在这里拼流量区块）
 # 必须在上面那批 mv（重命名 *_ip.txt）之后、rm/zip 之前。
 # 注：区域聚合(hk/jp/us/eu_region)、hk_cdn_ip、aws_hk_ip 已移除（流量分区改由上层自行处理）。
 #     产出的原始素材（供上层 yaml 自行拼流量区块）：
 #       - cloudfront_global.txt         CloudFront 全局边缘池 = 需探测的输入（⓪ 从 ip-ranges 抽）
 #       - cloudfront_region/<cc>.txt    CloudFront 具体 region 段按国家（权威，无需探测；⓪ 产出）
-#       - cloudfront_origin_facing.txt  CloudFront 回源出口段（存档；⓪ 产出）
-#       - ga_anycast.txt                Global Accelerator 真 anycast 段（就近直连、不探不分国；⓪ 产出）
+#       - cloudfront_origin_facing.txt  CloudFront 回源出口的 GLOBAL 池（无逐段国家，存档；⓪ 产出）
+#       - cloudfront_origin_region/<cc>.txt  回源出口里带 region 的段，按国家（权威；⓪ 产出）
+#       - ga_anycast.txt                Global Accelerator 里 region=GLOBAL 的静态 anycast（就近、不探；⓪ 产出）
+#       - ga_region/<cc>.txt            Global Accelerator 的区域 POP，按国家（不是 anycast；⓪ 产出）
 #       - cloudfront_pop/<cc>.txt + no_response.txt/unknown_iata.txt  CloudFront 按真实 POP 国家
 #                                       （快版探 global，每次打包；见①。后两个文件不进路由，只供①.6 对照）
 #       - cloudfront_pop_full/<cc>.txt + no_response.txt/unknown_iata.txt  逐 IP 全量抓取（可选，见①.5，低频单独跑）
-#       - aws_cc/<cc>.txt               AWS 按 region→国家（权威，无需探测；见④）
-#       - cdn_ip_all.txt / gfe_ip.txt / azure_fd_ip.txt   CDN 全集 / GFE / Azure FD
+#       - aws_cc/<cc>.txt               AWS 云主机段按 region→国家（权威；跨境 Local Zone 记实际国家；见④）
+#       - akamai_cc/<cc>.txt            Akamai 按官方 geofeed 落到的国家（见②）
+#       - cdn77_cc/<cc>.txt             CDN77 按官方 geofeed（见②）
+#       - bunny_cc/<cc>.txt             Bunny 官方边缘 IP 按 geoip 国家（抽查过，不是 anycast；见②）
+#       - azure_fd_ip.txt / azure_fd_global.txt / azure_fd_cc/<cc>.txt
+#                                       Front Door 全集 / anycast·粗前缀 / 单播 POP（见③）
+#       - cdn_ip_all.txt / gfe_ip.txt   CDN 全集 / GFE
 #       - geoip 的 mosdns_ip/<洲>/<国>.txt（各国段）
 # ============================================================
 IPDIR=mosdns_config/mosdns_ip
@@ -534,18 +541,23 @@ wget -O $IPDIR/airport-codes.csv \
 
 # ⓪ 从 AWS 官方 ip-ranges.json 拆 CloudFront / Global Accelerator（权威、几秒）：
 #   实测 Loyalsoldier 的 cloudfront == AWS 官方 CLOUDFRONT+ORIGIN_FACING（覆盖 IP 100% 相同），故用官方源、
-#   且自带 GLOBAL/region 标签。有 region 的直接权威分国、只有 GLOBAL 才需探测：
-#     - cloudfront_global.txt        CLOUDFRONT 的 GLOBAL 全局边缘池 = **唯一需要探测**的部分（①/①.5 的输入）
-#     - cloudfront_region/<cc>.txt   CLOUDFRONT 具体 region 段按国家（权威，独立，不必探）
-#     - cloudfront_origin_facing.txt CLOUDFRONT_ORIGIN_FACING 回源出口段（存档，一般不进客户端路由）
-#     - ga_anycast.txt               GLOBALACCELERATOR = 真 anycast（BGP 就近入网，像 Cloudflare/GFE，
-#                                    见 gen_cloudfront_split.py 头部官方链接）；整体存档、就近直连、不探不分国
+#   且自带 GLOBAL/region 标签。有 region 的直接权威分国；CLOUDFRONT 的 GLOBAL 才需要探测。
+#   GLOBALACCELERATOR 不是整段 anycast：region=GLOBAL 才是静态 anycast，具体 region 是该地 POP
+#   （2026-12 ipinfo：ap-east-1=香港、东京/法兰克福/圣保罗/圣何塞都对得上，anycast 标记只在 GLOBAL 上）。
+#     - cloudfront_global.txt             CLOUDFRONT 的 GLOBAL 全局边缘池 = **唯一需要探测**的部分（①/①.5 的输入）
+#     - cloudfront_region/<cc>.txt        CLOUDFRONT 具体 region 段按国家（权威，不必探）
+#     - cloudfront_origin_facing.txt      回源出口的 GLOBAL 池（没有逐段国家，存档，不拿 geoip 猜）
+#     - cloudfront_origin_region/<cc>.txt 回源出口里带 region 的段，按国家
+#     - ga_anycast.txt                    GA 的 GLOBAL 段（真 anycast，就近直连、不探不分国）
+#     - ga_region/<cc>.txt                GA 的区域 POP，按国家
 python3 "$(dirname "$0")/gen_cloudfront_split.py" \
   --aws-json https://ip-ranges.amazonaws.com/ip-ranges.json \
   --out-global $IPDIR/cloudfront_global.txt \
   --out-region-dir $IPDIR/cloudfront_region \
   --out-origin-facing $IPDIR/cloudfront_origin_facing.txt \
-  --out-ga $IPDIR/ga_anycast.txt || exit 1
+  --out-origin-region-dir $IPDIR/cloudfront_origin_region \
+  --out-ga $IPDIR/ga_anycast.txt \
+  --out-ga-region-dir $IPDIR/ga_region || exit 1
 
 # ① CloudFront 全局边缘池按真实 POP 国家分类（快版，每次打包）：
 #   geoip 把大量 CloudFront 边缘段标错国家（如香港 POP 段被标 US）。gen_cloudfront_pop.py 探测每个 /24 的
@@ -603,46 +615,86 @@ python3 "$(dirname "$0")/gen_cloudfront_pop.py" \
 #     cloudfront : https://ip-ranges.amazonaws.com/ip-ranges.json（service=CLOUDFRONT；本项目 ⓪ 已用官方）
 #   要切：把前面 geoip unpack 的 cloudflare/fastly 换成 wget 上述 URL 落成 *_ip.txt 即可（cloudfront 已是官方，无需动）。
 #
-# ② 大 CDN 的 ASN 段（没有规范官方全量列表的那几家，用 as.090227.xyz 按 ASN 抽即可，够用；
-#   bunny 另有可选官方 edge API https://api.bunny.net/system/edgeserverlist，想更准可换）。一行一个 CDN，增删即改此表：
+# ② 不是 anycast 的 CDN，按「IP 实际落在哪国」拆开。Cloudflare / Fastly / GFE 仍是 anycast，不在这里拆。
+#   akamai：单播。ASN 聚合（2.16.0.0/13 这种）跨国，不能整段当一个国家。用官方 geofeed
+#           https://ipgeo.akamai.com/akamai-geofeed.csv ，只标 ASN 覆盖到的段。2026-12 抽查
+#           港/东京/法兰克福/新加坡/台北/圣保罗，feed 的城市和 ipinfo 一致，且都不是 anycast。
+#   cdn77 ：单播。官方 feed https://network.cdn77.com/geolocation-feed （法兰克福、新加坡、维也纳对过）。
+#   bunny ：不是 anycast。官方边缘清单没有国家，而且多数边缘不在 AS200325 上（在 CDN77/Hetzner/Zenlayer）。
+#           所以 bunny_ip.txt 改收官方清单，再用已经 unpack 的国家段做交集。抽查布拉格/法尔肯施泰因/纽约/新加坡，
+#           geoip 国家都对。
+#   gcore ：anycast 和单播混着（2.56.220.0/24 是 anycast），又没有按前缀的国家 feed，geoip 还会把巴黎标成美国。
+#           不猜，整段留在 gcore_ip.txt。
+#   edgio ：AS15133/AS22822 已经不宣告前缀，文件是空的，没有可拆的。
+#   ASN 来源仍是 as.090227.xyz。一行一个 CDN，增删即改此表：
 declare -A CDN_ASN=(
-  [akamai]="AS20940 AS16625"      # Akamai
-  [edgio]="AS15133 AS22822"       # Edgio/EdgeCast + Limelight
-  [gcore]="AS199524"              # Gcore
-  [cdn77]="AS60068"               # CDN77
-  [bunny]="AS200325"              # BunnyCDN
+  [akamai]="AS20940 AS16625"      # Akamai，下面再用 geofeed 按国家拆
+  [edgio]="AS15133 AS22822"       # Edgio/EdgeCast + Limelight（现已无前缀）
+  [gcore]="AS199524"              # Gcore：anycast+单播混合，不拆
+  [cdn77]="AS60068"               # CDN77，下面再用官方 geofeed 按国家拆
 )
 for name in "${!CDN_ASN[@]}"; do
   : > $IPDIR/${name}_ip.txt
-  for asn in ${CDN_ASN[$name]}; do wget -qO- https://as.090227.xyz/$asn >> $IPDIR/${name}_ip.txt; done
+  # 每个 ASN 后面补一个换行。上一个文件如果不以换行结尾，下一段会粘成
+  # 「219.76.11.0/242.16.12.0/23」这种非法行，整段被丢掉。
+  for asn in ${CDN_ASN[$name]}; do
+    wget -qO- https://as.090227.xyz/$asn >> $IPDIR/${name}_ip.txt
+    echo >> $IPDIR/${name}_ip.txt
+  done
 done
 
-# ③ 抽 CDN IP 全集：cdn_ip_all = 各 CDN ∪ gfe(goog−cloud) ∪ azure_fd(ServiceTags)。均在 py 内处理。
-#    gen_cdn_sets.py 与本脚本同目录；只做拉源/合并/落盘，不做区域分区。gfe/azure/cdn_ip_all 供上层分区/verify。
+# Bunny 官方边缘（v4+v6）。先写成 bunny_ip.txt，cdn_ip_all 用这份，而不是 AS200325。
+python3 "$(dirname "$0")/gen_cdn_locate.py" \
+  --edges https://api.bunny.net/system/edgeserverlist/plain \
+          https://api.bunny.net/system/edgeserverlist/ipv6/plain \
+  --out-universe $IPDIR/bunny_ip.txt \
+  --geoip-dir $IPDIR \
+  --out-dir $IPDIR/bunny_cc || exit 1
+
+# Akamai / CDN77：官方 geofeed ∩ ASN。feed 没盖到的段写各自目录里的 unlocated.txt，不拿 geoip 猜。
+python3 "$(dirname "$0")/gen_cdn_locate.py" \
+  --universe $IPDIR/akamai_ip.txt \
+  --geofeed https://ipgeo.akamai.com/akamai-geofeed.csv \
+  --out-dir $IPDIR/akamai_cc || exit 1
+python3 "$(dirname "$0")/gen_cdn_locate.py" \
+  --universe $IPDIR/cdn77_ip.txt \
+  --geofeed https://network.cdn77.com/geolocation-feed \
+  --out-dir $IPDIR/cdn77_cc || exit 1
+
+# ③ 抽 CDN IP 全集，并把 Azure Front Door 拆开。
+#    Front Door 的 ServiceTags 不带 region，而且不全是 anycast（2026-12 抽查）：
+#      v4 /28 及更小、v6 /120 及更小 = 单播 POP（新加坡、台北、开普敦…），geoip 国家是对的，落 azure_fd_cc/
+#      更大的前缀 = anycast 或粗聚合（13.107.213.0/24、204.79.197.0/24 是 anycast；
+#      150.171.112.0/24 geoip 写美国、实际在伦敦），留在 azure_fd_global.txt，不按国家拆。
+#    azure_fd_ip.txt 仍是全集，给 cdn_ip_all。GFE 是 anycast，不拆。
 python3 "$(dirname "$0")/gen_cdn_sets.py" \
   --cdn $IPDIR/cloudflare_ip.txt $IPDIR/cloudfront_ip.txt $IPDIR/fastly_ip.txt \
         $IPDIR/akamai_ip.txt $IPDIR/edgio_ip.txt $IPDIR/gcore_ip.txt $IPDIR/cdn77_ip.txt $IPDIR/bunny_ip.txt \
   --gfe-from-google --azure-front-door \
+  --azure-geoip-dir $IPDIR \
   --out-cdn-all $IPDIR/cdn_ip_all.txt \
-  --out-gfe $IPDIR/gfe_ip.txt --out-azure $IPDIR/azure_fd_ip.txt || exit 1
+  --out-gfe $IPDIR/gfe_ip.txt --out-azure $IPDIR/azure_fd_ip.txt \
+  --out-azure-global $IPDIR/azure_fd_global.txt \
+  --out-azure-cc $IPDIR/azure_fd_cc || exit 1
 
-# ④ AWS 按 region→国家分类（权威、无需探测、几秒钟）：ip-ranges.json 每条前缀自带 region，region 是地理
-#   固定的单播（ap-east-1=香港、ap-northeast-1=东京、us-*=美国…），直接映射到国家。已排除
-#   CLOUDFRONT/GLOBALACCELERATOR（边缘/anycast，已由 ⓪ gen_cloudfront_split.py 单独拆分处理）。每国落 aws_cc/<cc>.txt。
-#   region→国家表见 gen_aws_region.AWS_REGION2CC；已补 ap-east-2=台北(TW)、ap-southeast-6=新西兰(NZ)、
-#   eusc-de-east-1=主权云德国(DE)、sa-west-1=智利(CL)、us-south-1=美国。me-west-1 官方 region 表暂无、归属未定，
-#   故不映射（脚本会 [WARN] 告警，将来 AWS 明确了补一行即可）。
-#   想要更细（区分 us-east/us-west 等）就把 --group 换成 region -> aws_cc/<region>.txt。网络退化自动跳过。
+# ④ AWS 云主机段按 region→国家（权威、无需探测、几秒钟）。每国落 aws_cc/<cc>.txt。
+#   这步本来就在拆：ap-east-1→hk、ap-northeast-1→jp、us-*→us。
+#   不收 CLOUDFRONT / GLOBALACCELERATOR（⓪ 已经按「GLOBAL 池」和「区域 POP」拆开了），
+#   也不收 region=GLOBAL（Route53 / Chime / IVS 那些全球地址，不绑一个国家）。
+#   跨境 Local Zone 记机器所在国，不跟父 region：台北(ap-northeast-1-tpe-1)→tw 而不是 jp，
+#   伊斯坦布尔→tr、圣地亚哥→cl、拉各斯→ng、河内→vn 等（表在 gen_aws_region.NBG2CC）。
+#   me-west-1 = 沙特（利雅得），2026-12 ip-ranges 已在发这段，补进国家表。
+#   想要更细（区分 us-east/us-west，Local Zone 也单独成文件）就把 --group 换成 region。网络退化自动跳过。
 python3 "$(dirname "$0")/gen_aws_region.py" \
   --aws-json https://ip-ranges.amazonaws.com/ip-ranges.json \
   --out-dir $IPDIR/aws_cc --group country || exit 1
 
-# ⑤（可选，默认开）Azure 按 region→国家：ServiceTags 每条自带 region（eastasia=香港、japaneast=东京、
-#   taiwannorth=台湾…），能像 AWS 一样权威分国。但规模很大（实测 77 region / ~4.5 万条前缀），且这些是 Azure
-#   云主机段（不是 CDN），故默认注释、按需开启。AzureFrontDoor/CDN 那批全球 anycast 边缘不在这里、已由 ③ 的
-#   azure_fd 收（gen_azure_region.py 会自动跳过）。默认自动发现 ServiceTags；产出 aws 同款 azure_cc/<cc>.txt。
- python3 "$(dirname "$0")/gen_azure_region.py" \
-   --out-dir $IPDIR/azure_cc
+# ⑤ Azure 云主机段按 region→国家：ServiceTags 每条自带 region（eastasia=香港、japaneast=东京、
+#   taiwannorth=台湾…），和 AWS 一样权威分国。规模大（约 4.5 万条前缀），这是云主机不是 CDN。
+#   Front Door 不在这里拆（③ 已经把单播 POP 和 anycast 分开了；gen_azure_region.py 会跳过那两个标签）。
+#   产出 azure_cc/<cc>.txt。
+python3 "$(dirname "$0")/gen_azure_region.py" \
+  --out-dir $IPDIR/azure_cc || exit 1
 
 rm mosdns_config/geosite.dat
 rm mosdns_config/geoip.dat

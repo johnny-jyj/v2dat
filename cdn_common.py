@@ -8,7 +8,7 @@ cdn_common.py —— v2dat 侧「抽 CDN / 云厂商 IP」这批脚本的**公�
   谁需要就 `import cdn_common`，一处改、处处生效。
 
 在用的：gen_cloudfront_pop / gen_cloudfront_pop_full / cft_pop_compare / gen_aws_region /
-        gen_cloudfront_split / gen_cdn_sets。
+        gen_cloudfront_split / gen_cdn_sets / gen_cdn_locate。
 
 只放「谁都可能用」的通用件：
   - load_nets / collapse_per_version / write_nets : 读 / 按版本合并 / 排序落盘 CIDR
