@@ -10,7 +10,9 @@ on:
 jobs:
 
   build:
-    runs-on: ubuntu-latest
+    # ubuntu-latest 在 2026-11 切到 26.04 之后，整段 /24 探测稳定超过 6 小时。
+    # 24.04 上同一套全量探测大多在 3.5–5 小时内跑完。
+    runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
 
