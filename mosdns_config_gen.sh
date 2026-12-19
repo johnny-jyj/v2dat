@@ -576,7 +576,7 @@ python3 "$(dirname "$0")/gen_cloudfront_pop.py" \
   --out-dir $IPDIR/cloudfront_pop \
   --iata-db $IPDIR/airport-codes.csv \
   --max-probes-per-24 0 \
-  --concurrency 8192 --timeout 3 || exit 1
+  --concurrency 8192 --timeout 4 || exit 1
 
 # ①.5（可选，低频单独跑，别放进每次打包）逐 IP 全量抓取版：把 cloudfront_global 每个 IP 都探一遍，
 #   **不做 /24 假设**——有响应按 cf-pop 国家、相邻同国能合多大合多大；探了没响应的 IP 单列 no_response.txt；
